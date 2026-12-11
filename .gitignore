@@ -1,0 +1,8 @@
+__pycache__/
+.venv/
+.env
+*.safetensors
+*.mp4
+*.bak
+H3_LATENTS/
+output/

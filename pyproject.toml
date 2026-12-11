@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-h3-latent-continuation"
+description = "Seamless sequential MiniMax H3 clips: pin the ending latent at the next clip's head, checkpoint chains with partial-rerun support, automatic overlap trimming."
+version = "1.0.0"
+license = { file = "LICENSE.txt" }
+dependencies = []
+requires-python = ">=3.10"
+
+[project.urls]
+Repository = "https://github.com/bneyjr/ComfyUI-H3-LatentContinuation"
+
+[tool.comfy]
+PublisherId = ""  # filled in at first publish after the publisher identity exists
+DisplayName = "H3 Latent Continuation"

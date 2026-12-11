@@ -1,0 +1,386 @@
+"""Unit tests for the H3 latent continuation nodes (torch only, no
+ComfyUI runtime needed - the pack uses its nested-tensor fallback outside
+ComfyUI, and the real comfy.nested_tensor path is verified live on the
+rig). Run from the repo root:
+
+    python tests/test_h3_latent_continue.py
+
+Covers the H3 temporal grid math, tail extraction, save/load roundtrip
+(tensor + metadata), continuation pinning (values, noise mask, trim
+counters, canvas guard, clamping), the per-step mask enforcement math
+(the KSamplerX0Inpaint blend), and clip-head trimming.
+"""
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+import torch
+
+_NODE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "..", "nodes.py")
+spec = importlib.util.spec_from_file_location("rn_h3_latent_continue",
+                                              os.path.normpath(_NODE))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+failures = []
+
+
+def check(name, cond, detail=""):
+    status = "PASS" if cond else "FAIL"
+    print(f"[{status}] {name} {detail}")
+    if not cond:
+        failures.append(name)
+
+
+def synth_latent(width=1344, height=768, frames=124):
+    """A stand-in H3 AV latent with traceable content: token t of the
+    video latent is filled with the constant t, the audio likewise."""
+    T = None
+    # derive token count for the frame count like nodes_minimax_h3 does
+    n = 5
+    while n < frames:
+        n += 17
+    T = 2 + ((n - 5) // 17) * 5
+    A = round(n / mod.FPS * mod.AUDIO_LATENT_FPS)
+    v = torch.arange(T, dtype=torch.float32).view(1, 1, T, 1, 1).expand(
+        1, mod.LATENT_CHANNELS, T, height // 16, width // 16).contiguous()
+    a = torch.arange(A, dtype=torch.float32).view(1, 1, 1, A).expand(
+        1, mod.AUDIO_CHANNELS, 2, A).contiguous()
+    return {"samples": mod.pack_av(v, a)}, T, A, n
+
+
+# ---------------------------------------------------------------- grid math
+check("T(5 frames)=2", mod.total_frames(2) == 5, str(mod.total_frames(2)))
+check("T(7 tokens)=22 frames", mod.total_frames(7) == 22)
+check("T(37 tokens)=124 frames", mod.total_frames(37) == 124, str(mod.total_frames(37)))
+check("tail of last 1 token = 4 frames", mod.tail_pixel_frames(37, 1) == 4)
+check("tail of last 3 tokens = 4+1+4 = 9 frames", mod.tail_pixel_frames(37, 3) == 9,
+      str(mod.tail_pixel_frames(37, 3)))
+check("tail of last 5 tokens = 17 frames", mod.tail_pixel_frames(37, 5) == 17)
+check("last token of a T=2+5k clip always covers 4 frames",
+      all(mod.tail_pixel_frames(2 + 5 * k, 1) == 4 for k in range(1, 10)))
+check("tail of last 2 tokens of T=2 = 5 frames", mod.tail_pixel_frames(2, 2) == 5)
+check("grid matches core video_latent_t", all(
+    mod.total_frames(2 + 5 * k) == 5 + 17 * k for k in range(0, 30)))
+
+# ------------------------------------------------------------- extraction
+lat, T, A, frames = synth_latent()
+check("synthetic clip: T=37 A=%d" % A, (T, A) == (37, 207), f"T={T} A={A}")
+
+ex = mod.H3ExtractEndingLatent()
+tail, px, info = ex.extract(lat, 1)
+tv, ta = tail["samples"].unbind()
+check("tail video T=1", tv.shape[2] == 1, str(tuple(tv.shape)))
+check("tail keeps last token values", bool((tv == 36).all()))
+check("single slice -> 4 pixel frames", px == 4, str(px))
+ka1 = int(round(A * 4 / frames))
+check("audio tail proportional (1 slice)", ta.shape[-1] == ka1, f"{ta.shape[-1]} vs {ka1}")
+check("audio tail takes the END", bool((ta == torch.arange(A - ka1, A).float().view(1, 1, 1, -1).expand(ta.shape)).all()))
+meta = tail[mod.META_KEY]
+check("meta pixel_frames=4 (SOURCE-aligned, not standalone grid)",
+      meta["pixel_frames"] == 4, str(meta.get("pixel_frames")))
+check("meta token_frames=[4]", meta.get("token_frames") == [4], str(meta.get("token_frames")))
+check("meta source_total_frames=124", meta.get("source_total_frames") == 124)
+check("meta canvas", (meta["width"], meta["height"]) == (1344, 768))
+check("meta video_slices=1", meta["video_slices"] == 1)
+
+tail3, px3, _ = ex.extract(lat, 3)
+tv3, ta3 = tail3["samples"].unbind()
+check("3 slices -> 9 pixel frames", px3 == 9, str(px3))
+check("3-slice tail keeps order", bool((tv3[:, :, 0] == 34).all() and (tv3[:, :, 2] == 36).all()))
+ka3 = int(round(A * 9 / frames))
+check("audio tail proportional (3 slices)", ta3.shape[-1] == ka3, f"{ta3.shape[-1]} vs {ka3}")
+
+tail3meta = tail3[mod.META_KEY]
+check("3-slice meta token_frames=[4,1,4]", tail3meta.get("token_frames") == [4, 1, 4],
+      str(tail3meta.get("token_frames")))
+check("3-slice meta pixel_frames=9", tail3meta.get("pixel_frames") == 9)
+
+# slices larger than the clip clamp, not error
+tailbig, pxb, _ = ex.extract(lat, 100)
+tvb, _ = tailbig["samples"].unbind()
+check("over-ask clamps to T-1? (clamps to T)", tvb.shape[2] == 37, str(tvb.shape[2]))
+
+# plain (non-nested) latent rejected with readable message
+try:
+    ex.extract({"samples": torch.zeros(1, 4, 64, 64)}, 1)
+    check("rejects plain latent", False)
+except ValueError as e:
+    check("rejects plain latent", "H3 AV latent" in str(e), str(e)[:60])
+
+# ------------------------------------------------------- save/load roundtrip
+tmp = tempfile.mkdtemp(prefix="h3_tail_")
+mod._output_dir = lambda: tmp
+sv = mod.H3SaveEndingLatent()
+res_s1 = sv.save(tail, "unittest_tail_s1")
+loaded_s1, _ = mod.H3LoadEndingLatent().load(os.path.basename(res_s1["result"][0]))
+res = sv.save(tail3, "unittest_tail")
+rel, passthrough = res["result"]
+path = os.path.join(tmp, os.path.basename(rel))
+check("file saved under H3_LATENTS", rel.startswith(mod.SAVE_DIRNAME + os.sep) and os.path.exists(path))
+st = None
+import safetensors.torch
+stv, sta = (lambda d: (d["video"], d["audio"]))(safetensors.torch.load_file(path))
+check("saved video dtype float32 cpu", stv.dtype == torch.float32 and not stv.is_cuda)
+check("saved tensors bit-exact", bool((stv == tv3).all() and (sta == ta3).all()))
+hdr_bytes = open(path, "rb")
+n = int.from_bytes(hdr_bytes.read(8), "little")
+header = json.loads(hdr_bytes.read(n).decode("utf-8"))
+hdr_bytes.close()
+flat = header.get("__metadata__") or header.get("_metadata__") or header
+check("header carries grid meta", int(flat.get("pixel_frames", -1)) == 9
+      and int(flat.get("video_slices", -1)) == 3, json.dumps(flat)[:150])
+
+ld = mod.H3LoadEndingLatent()
+files = mod._list_files()
+check("Load lists the file", os.path.basename(rel) in files, str(files))
+loaded, linfo = ld.load(os.path.basename(rel))
+lv, la = loaded["samples"].unbind()
+check("loaded tensors bit-exact", bool((lv == tv3).all() and (la == ta3).all()))
+lmeta = loaded[mod.META_KEY]
+check("loaded meta ints restored", lmeta["pixel_frames"] == 9
+      and lmeta["video_slices"] == 3 and lmeta["width"] == 1344)
+check("loaded canvas matches", (lmeta["latent_h"], lmeta["latent_w"]) == (48, 84))
+check("IS_CHANGED is a fingerprint string",
+      mod.H3LoadEndingLatent.IS_CHANGED(os.path.basename(rel)) is not None)
+check("VALIDATE_INPUTS accepts", mod.H3LoadEndingLatent.VALIDATE_INPUTS(os.path.basename(rel)) is True)
+check("VALIDATE_INPUTS rejects unknown", mod.H3LoadEndingLatent.VALIDATE_INPUTS("nope.safetensors") is not True)
+
+# ----------------------------------------------------------- continuation
+cont = mod.H3ContinueFromLatent()
+fresh, T2, A2, frames2 = synth_latent(frames=124)  # same canvas, same length
+pinned, trim, cinfo = cont.apply(fresh, loaded, True)
+pv, pa = pinned["samples"].unbind()
+mv, ma = pinned["noise_mask"].unbind()
+check("pinned head == tail video end", bool((pv[:, :, :3] == tv3).all()), str(trim))
+check("noise mask zeros the head", bool((mv[:, :, :3] == 0).all()))
+check("noise mask ones the rest", bool((mv[:, :, 3:] == 1).all()))
+check("trim_frames = 9", trim == 9, str(trim))
+check("audio head pinned", bool((pa[..., :lmeta["audio_slices"]] == la).all()))
+check("audio mask zeros head", bool((ma[..., :lmeta["audio_slices"]] == 0).all()))
+
+# pin_audio off: audio untouched, mask all ones
+pinned2, trim2, _ = cont.apply(fresh, loaded, False)
+pa2 = pinned2["samples"].unbind()[1]
+ma2 = pinned2["noise_mask"].unbind()[1]
+check("pin_audio off keeps fresh audio untouched",
+      bool((pa2 == fresh["samples"].unbind()[1]).all()))
+check("pin_audio off mask all ones", bool((ma2 == 1).all()))
+
+# shorter continuation clip: clamp kv to fresh T-1
+short, Ts, As, fs = synth_latent(frames=39)  # T = 2+5*2 = 12? 39 -> n=39, T=12
+pinned3, trim3, _ = cont.apply(short, loaded, True)
+pv3 = pinned3["samples"].unbind()[0]
+check("short clip clamps head", pv3.shape[2] == Ts and bool((pv3[:, :, :3] == tv3).all()),
+      f"T={Ts}")
+check("trim still 9 (tokens fully fit)", trim3 == 9, str(trim3))
+
+# single-slice continuation: trim must be 4 (source-aligned), not 1
+pinned_s, trim_s, _ = cont.apply(fresh, loaded_s1, True)
+mv_s = pinned_s["noise_mask"].unbind()[0]
+check("single-slice trim_frames = 4 (source-aligned)", trim_s == 4, str(trim_s))
+check("single-slice pins 1 token", bool((mv_s[:, :, :1] == 0).all()))
+
+# canvas mismatch raises
+wrong, _, _, _ = synth_latent(width=768, height=768)
+try:
+    cont.apply(wrong, loaded, True)
+    check("canvas mismatch raises", False)
+except ValueError as e:
+    check("canvas mismatch raises", "canvas mismatch" in str(e), str(e)[:80])
+
+# ------------------------------------------------- per-step enforcement math
+# Simulate the stock KSamplerX0Inpaint merge at a few sigmas: the pinned
+# region must stay bit-exact no matter what the "model" predicts.
+x = torch.randn_like(pv)
+mvv, _ = pinned["noise_mask"].unbind()
+clean = pv.clone()
+for sigma in (1.0, 0.6, 0.2, 0.0):
+    x = x * mvv + clean * (1 - mvv)   # per-step merge (mask 0 -> clean)
+    x = x + torch.randn_like(x) * 0.5 * mvv  # "sampling" in free region
+check("pinned region bit-exact under per-step merge",
+      bool((x[:, :, :3] == clean[:, :, :3]).all()))
+
+# ---------------------------------------------------------------- trimming
+tr = mod.H3TrimClipHead()
+imgs = torch.arange(100, dtype=torch.float32).view(100, 1, 1, 1).expand(100, 4, 4, 3)
+aud = {"waveform": torch.zeros(1, 2, 48000), "sample_rate": 48000}
+out_i, out_a, oinfo = tr.trim(imgs, 12, 24.0, aud)
+check("trim drops 12 frames", out_i.shape[0] == 88)
+check("trim keeps order (frame 12 first)", bool((out_i[0] == imgs[12]).all()))
+check("audio cut 24000 samples", out_a["waveform"].shape[-1] == 24000, str(out_a["waveform"].shape))
+check("trim 0 passthrough", tr.trim(imgs, 0, 24.0, aud)[0].shape[0] == 100)
+
+# ------------------------------------------------- chain mode (IDE folding)
+# Save overwrite: fixed filename, previous tail kept as .bak
+sv2 = mod.H3SaveEndingLatent()
+r1 = sv2.save(tail3, "chain_tail", overwrite=True)
+check("overwrite save 1 -> chain_tail.safetensors",
+      os.path.basename(r1["result"][0]) == "chain_tail.safetensors")
+r2 = sv2.save(tail, "chain_tail", overwrite=True)
+check("overwrite save 2 keeps same filename",
+      os.path.basename(r2["result"][0]) == "chain_tail.safetensors")
+check("previous tail kept as .bak",
+      os.path.exists(os.path.join(tmp, "chain_tail.safetensors.bak")),
+      str(sorted(os.listdir(tmp))))
+check("no auto-increment in overwrite mode",
+      not any(f.startswith("chain_tail_") for f in os.listdir(tmp)))
+r3 = sv2.save(tail, "chain_tail", overwrite=False)
+check("overwrite=False still auto-increments",
+      os.path.basename(r3["result"][0]) == "chain_tail_001.safetensors")
+
+# Load allow_missing: empty-tail marker instead of failure
+ld2 = mod.H3LoadEndingLatent()
+empty_tail, einfo = ld2.load("never_saved.safetensors", allow_missing=True)
+check("allow_missing returns empty marker",
+      (empty_tail.get(mod.META_KEY) or {}).get("empty") is True, str(einfo)[:60])
+check("allow_missing info says fresh run", "fresh run" in einfo)
+check("VALIDATE_INPUTS accepts missing with allow_missing",
+      mod.H3LoadEndingLatent.VALIDATE_INPUTS("never_saved.safetensors",
+                                              allow_missing=True) is True)
+check("VALIDATE_INPUTS still rejects missing by default",
+      mod.H3LoadEndingLatent.VALIDATE_INPUTS("never_saved.safetensors") is not True)
+try:
+    ld2.load("never_saved.safetensors", allow_missing=False)
+    check("load without allow_missing raises on missing", False)
+except Exception:
+    check("load without allow_missing raises on missing", True)
+
+# Continue passthrough on empty tail: first run of a chain
+freshB, _, _, _ = synth_latent(frames=124)
+outB, trimB, binfo = cont.apply(freshB, empty_tail, True)
+check("empty tail -> trim 0", trimB == 0, str(trimB))
+check("empty tail -> latent unchanged",
+      outB is freshB or bool((outB["samples"].unbind()[0] ==
+                              freshB["samples"].unbind()[0]).all()))
+check("empty tail -> no noise_mask added", "noise_mask" not in outB, binfo[:60])
+
+# and the same Continue still pins a real tail afterwards (chain resumes)
+pinnedC, trimC, _ = cont.apply(freshB, loaded, True)
+check("real tail after empty run still pins (trim 9)", trimC == 9, str(trimC))
+
+# use_tail switch: off = fresh render, tail ignored
+outS, trimS, sinfo = cont.apply(freshB, loaded, True, use_tail=False)
+check("use_tail off -> trim 0", trimS == 0, str(trimS))
+check("use_tail off -> latent unchanged",
+      outS is freshB or bool((outS["samples"].unbind()[0] ==
+                              freshB["samples"].unbind()[0]).all()))
+check("use_tail off -> no noise_mask", "noise_mask" not in outS, sinfo[:50])
+# back-compat: positional apply(fresh, loaded, True) still pins (use_tail default True)
+outP, trimP, _ = cont.apply(freshB, loaded, True)
+check("positional call back-compat still pins", trimP == 9, str(trimP))
+# use_tail on with real tail: normal pin
+outT, trimT, _ = cont.apply(freshB, loaded, True, use_tail=True)
+check("use_tail on pins (trim 9)", trimT == 9, str(trimT))
+
+# ------------------------------------- checkpoint chain (partial rerun support)
+sv3 = mod.H3SaveEndingLatent()
+ld3 = mod.H3LoadEndingLatent()
+r1 = sv3.save(tail3, "ckp_tail", update_head=True)
+check("ckpt save 1 -> ckp_tail_001",
+      r1["result"][0].endswith("ckp_tail_001.safetensors"),
+      r1["result"][0])
+head1 = open(os.path.join(tmp, "ckp_tail.head")).read().strip()
+check("head pointer -> 001", head1 == "ckp_tail_001.safetensors", head1)
+r2 = sv3.save(tail, "ckp_tail", update_head=True)
+check("ckpt save 2 -> ckp_tail_002",
+      r2["result"][0].endswith("ckp_tail_002.safetensors"), r2["result"][0])
+head2 = open(os.path.join(tmp, "ckp_tail.head")).read().strip()
+check("head pointer rolls -> 002", head2 == "ckp_tail_002.safetensors", head2)
+check("ckpt 001 still exists (nothing lost)",
+      os.path.exists(os.path.join(tmp, "ckp_tail_001.safetensors")))
+jr = open(os.path.join(tmp, "ckp_tail.journal")).read().splitlines()
+check("journal has 2 SAVE lines", len(jr) == 2, str(jr))
+
+# follow-head load: picks up 002 (the 1-slice tail)
+l_head, linfo = ld3.load("whatever.safetensors", allow_missing=True,
+                         chain_name="ckp_tail", start_at=0)
+check("follow-head loads 002 (video_slices 1)",
+      (l_head.get(mod.META_KEY) or {}).get("video_slices") == 1, linfo[:80])
+tv1, ta1 = tail["samples"].unbind()
+lv2, la2 = l_head["samples"].unbind()
+check("follow-head is bit-exact vs saved tail",
+      bool((lv2 == tv1).all() and (la2 == ta1).all()))
+
+# explicit rerun: start_at 1 loads 001 (the 3-slice tail)
+l_1, i1 = ld3.load("whatever.safetensors", allow_missing=True,
+                   chain_name="ckp_tail", start_at=1)
+check("start_at=1 loads 001 (video_slices 3)",
+      (l_1.get(mod.META_KEY) or {}).get("video_slices") == 3, i1[:80])
+
+# missing checkpoint: loud failure
+try:
+    ld3.load("whatever.safetensors", allow_missing=True,
+             chain_name="ckp_tail", start_at=99)
+    check("start_at missing raises", False)
+except Exception:
+    check("start_at missing raises", True)
+check("VALIDATE_INPUTS start_at=99 errors",
+      mod.H3LoadEndingLatent.VALIDATE_INPUTS(
+          "x.safetensors", True, "ckp_tail", 99) is not True)
+check("VALIDATE_INPUTS start_at=1 ok",
+      mod.H3LoadEndingLatent.VALIDATE_INPUTS(
+          "x.safetensors", True, "ckp_tail", 1) is True)
+
+# first-run of a fresh chain: missing head pointer -> empty tail
+l_fresh, finfo = ld3.load("x.safetensors", allow_missing=True,
+                          chain_name="brand_new_chain", start_at=0)
+check("fresh chain head-missing -> empty marker",
+      (l_fresh.get(mod.META_KEY) or {}).get("empty") is True, finfo[:60])
+fj = open(os.path.join(tmp, "brand_new_chain.journal")).read()
+check("fresh run logged in journal (branch root)",
+      "LOAD fresh" in fj, fj.strip()[-80:])
+check("VALIDATE_INPUTS fresh chain allow_missing ok",
+      mod.H3LoadEndingLatent.VALIDATE_INPUTS(
+          "x.safetensors", True, "brand_new_chain", 0) is True)
+check("VALIDATE_INPUTS fresh chain strict errors",
+      mod.H3LoadEndingLatent.VALIDATE_INPUTS(
+          "x.safetensors", False, "brand_new_chain", 0) is not True)
+
+# IS_CHANGED follows the pointer file
+c1 = mod.H3LoadEndingLatent.IS_CHANGED("x.safetensors", True, "ckp_tail", 0)
+sv3.save(tail3, "ckp_tail", update_head=True)
+c2 = mod.H3LoadEndingLatent.IS_CHANGED("x.safetensors", True, "ckp_tail", 0)
+check("IS_CHANGED changes when head rolls", c1 != c2, "%s vs %s" % (c1, c2))
+
+# back-compat: positional/legacy paths untouched
+check("legacy fixed-file load still works",
+      ld3.load("unittest_tail.safetensors")[1].startswith("loaded unittest_tail"))
+
+# ------------------------------------------------- control panel (one node
+# to rule them all: outputs wire into the chain nodes' converted inputs)
+cp = mod.H3ChainControls()
+out = cp.panel("my_chain", 4, True, False, True, 3, "checkpoint chain")
+check("panel checkpoint mode", out == ("my_chain", 4, True, False, True, 3,
+                                      True, False), str(out))
+out = cp.panel("c", 0, True, True, True, 3, "fixed name (overwrite)")
+check("panel fixed-name mode", out[6] is False and out[7] is True, str(out))
+out = cp.panel("c", 0, True, True, True, 3, "archive only")
+check("panel archive-only mode", out[6] is False and out[7] is False, str(out))
+ti = mod.H3ChainControls.INPUT_TYPES()
+check("panel registered", "H3ChainControls" in mod.NODE_CLASS_MAPPINGS)
+check("panel output order matches docs",
+      mod.H3ChainControls.RETURN_NAMES == ("chain_name", "start_at",
+          "use_tail", "pin_audio", "allow_missing", "slices",
+          "update_head", "overwrite"))
+
+# ------------------------------------------------------------- registration
+check("6 nodes registered", set(mod.NODE_CLASS_MAPPINGS) == {
+    "H3ExtractEndingLatent", "H3SaveEndingLatent", "H3LoadEndingLatent",
+    "H3ContinueFromLatent", "H3TrimClipHead", "H3ChainControls"},
+      str(mod.NODE_CLASS_MAPPINGS))
+check("Save is an OUTPUT_NODE (execution not pruned)",
+      mod.H3SaveEndingLatent.OUTPUT_NODE is True)
+it = mod.H3LoadEndingLatent.INPUT_TYPES()
+check("Load combo lists files", isinstance(it["required"]["latent_file"][0], list))
+
+shutil.rmtree(tmp, ignore_errors=True)
+print()
+if failures:
+    print("FAILED: %d -> %s" % (len(failures), failures))
+    sys.exit(1)
+print("ALL PASS")
