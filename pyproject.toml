@@ -10,5 +10,5 @@ requires-python = ">=3.10"
 Repository = "https://github.com/bneyjr/ComfyUI-H3-LatentContinuation"
 
 [tool.comfy]
-PublisherId = ""  # filled in at first publish after the publisher identity exists
+PublisherId = "bney"
 DisplayName = "H3 Latent Continuation"
