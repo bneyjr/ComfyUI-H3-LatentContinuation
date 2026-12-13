@@ -87,6 +87,26 @@ each run pinned, and the checkpoint Save journals it
 cached the Load node. Pinning behind the head is announced as
 `RERUN: pinning ...` in the node info and the journal.
 
+**Non-obvious rerun cases**:
+
+- **Checkpoint ids are not clip numbers.** After the first rerun, redoing
+  clip 2 saves a *new* checkpoint id while the clip number stays 2. Use
+  `start_after_clip` (id resolution is automatic); keep raw `start_at`
+  for pinning a specific checkpoint id on pre-v1.1 chains.
+- **Redoing clip 1 / a fresh take has no pin.** There is no "clip 0" to
+  start after: use a **new `chain_name`** and render fresh
+  (`start_at = 0`, `allow_missing` on, `use_tail` off). Re-queueing the
+  same chain name with `start_at = 0` **follows the head and pins the
+  broken take's ending** - that renders a *continuation* of the bad clip,
+  not a redo. The abandoned chain stays archived on disk.
+- **After any rerun, reset the knobs.** Set `start_at` and
+  `start_after_clip` back to 0 before queueing new clips - a stale pin
+  continues the chain from the wrong checkpoint. The Load node detects
+  this and warns `RERUN: pinning 001 while the head is at 005`.
+- **The lineage file is the current branch**, not the full history:
+  rerun rows truncate it. Pre-v1.1 chains bootstrap it from the journal
+  on first touch; delete the `.lineage` file to rebuild it.
+
 Single-writer operation: one ComfyUI queue runs one prompt at a time, and
 the chain assumes that. Do not point two simultaneous ComfyUI instances
 at the same chain name.
