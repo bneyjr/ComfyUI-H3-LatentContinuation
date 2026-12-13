@@ -107,6 +107,24 @@ cached the Load node. Pinning behind the head is announced as
   rerun rows truncate it. Pre-v1.1 chains bootstrap it from the journal
   on first touch; delete the `.lineage` file to rebuild it.
 
+**Series without continuation** (independent fresh clips - no chaining):
+
+- **Option A - throwaway series, zero bookkeeping**: `use_tail` off +
+  **mute the Save node** + queue everything. Every render is fresh and
+  independent. Keep the Load node *un-muted* - muting Load starves the
+  sampler's latent input. The console prints
+  `WARNING: use_tail is OFF but a real tail is wired` on each run: that
+  is the fresh-mode confirmation, not an error. Point `chain_name` at a
+  scratch name (`series_scratch_`) so Load's journal lines stay out of
+  your real chains.
+- **Option B - series with archived endings (cherry-pickable later)**:
+  `save_mode` = `archive only` + `use_tail` off. No head pointer is
+  written, so every clip renders fresh, but each ending latent is kept as
+  `name_001`, `_002`, ... To continue from *one* of them later: switch
+  `save_mode` back to `checkpoint chain` and set `start_at = NNN` (raw
+  checkpoint id - archive files have no lineage ordinals); the chain
+  grows from exactly that take.
+
 Single-writer operation: one ComfyUI queue runs one prompt at a time, and
 the chain assumes that. Do not point two simultaneous ComfyUI instances
 at the same chain name.
