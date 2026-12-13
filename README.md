@@ -66,6 +66,7 @@ next clip from it. Files live under `output/H3_LATENTS/`:
 mychain_001.safetensors   mychain_002.safetensors   ...
 mychain.head              -> mychain_002.safetensors
 mychain.journal           append-only: LOAD/SAVE lines with timestamps
+mychain.lineage           clip ordinal -> checkpoint map (v1.1)
 ```
 
 **Partial rerun**: if clip 5 of a chain looks wrong, fix its prompt, set
@@ -75,6 +76,16 @@ checkpoint 4 -> `start_at = 4`), queue it - it re-renders from checkpoint
 rest. Original checkpoints are never overwritten. A missing explicit
 checkpoint fails loudly; a missing head on a fresh chain follows the
 `allow_missing` first-run rule.
+
+**Rerun by clip number (v1.1)**: `start_after_clip = N` on the panel
+continues from the ending of clip N - no checkpoint-id bookkeeping. It
+resolves through the chain's `.lineage` file (clips created before v1.1
+bootstrap theirs from the journal automatically) and takes precedence
+over `start_at`. Provenance is cache-proof: the Load node records what
+each run pinned, and the checkpoint Save journals it
+(`SAVE checkpoint 006 -> ... (pinned from 004)`), even when ComfyUI
+cached the Load node. Pinning behind the head is announced as
+`RERUN: pinning ...` in the node info and the journal.
 
 Single-writer operation: one ComfyUI queue runs one prompt at a time, and
 the chain assumes that. Do not point two simultaneous ComfyUI instances
