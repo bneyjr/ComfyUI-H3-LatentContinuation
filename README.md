@@ -4,6 +4,20 @@ Seamless sequential MiniMax H3 clips for ComfyUI: chain video segments with
 an invisible join by pining the previous clip's **ending latent** at the
 next clip's head - no last-frame-as-reference drift.
 
+## Changelog
+
+**1.2.0** — Cache-race fix. ComfyUI fingerprints a node's inputs at QUEUE time,
+but a checkpoint chain's head pointer rolls at EXECUTION time (when the previous
+clip's Save runs). Queueing clip N+1 while clip N is still rendering therefore
+fingerprinted the pre-roll head, matched the previous run's cache entry, and served
+a STALE continuation tail - the queued beat silently chained from an old
+checkpoint, with no error and no journal LOAD line. The Load node now busts the
+output cache unconditionally in chain mode, so every beat resolves the head at
+execution time and always journals its LOAD line.
+
+**1.1.0** - Per-chain `.lineage` file, rerun by clip number (`start_after_clip`),
+cache-proof pin provenance (Load->Save pin handshake), rerun tripwires.
+
 ## The problem
 
 The common way to chain H3 clips - decode the last clip's final frame and
