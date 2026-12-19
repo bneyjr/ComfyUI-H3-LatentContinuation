@@ -8,6 +8,7 @@ Fetches exact node schemas (widget names/order) from the live rig
 
 No private assets: text-to-video conditioning (no LoadImage), public
 Comfy-Org/MiniMax-H3 model filenames, placeholder prompts.
+© 2026 Raspberry Productions.
 """
 import json
 import os
