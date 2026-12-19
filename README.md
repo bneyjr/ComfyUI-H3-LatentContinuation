@@ -1,5 +1,7 @@
 # ComfyUI-H3-LatentContinuation
 
+**by Raspberry Productions**
+
 Seamless sequential MiniMax H3 clips for ComfyUI: chain video segments with
 an invisible join by pining the previous clip's **ending latent** at the
 next clip's head - no last-frame-as-reference drift.
@@ -225,3 +227,4 @@ No dependencies beyond ComfyUI itself (torch + safetensors ship with it).
 ## License
 
 GPL-3.0 - see [LICENSE.txt](LICENSE.txt).
+© 2026 Raspberry Productions.
