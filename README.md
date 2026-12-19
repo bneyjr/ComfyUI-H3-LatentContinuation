@@ -6,6 +6,18 @@ next clip's head - no last-frame-as-reference drift.
 
 ## Changelog
 
+**1.3.0** — Validation-defer fix (wired-input blindness). ComfyUI does not pass
+link-converted inputs to `VALIDATE_INPUTS`: when the Load node's widgets are
+wired from another node (e.g. a controls fan), validation receives only
+defaults and cannot see `allow_missing`/`chain_name`. The missing-file and
+missing-head checks therefore hard-failed **first-run queues** of wired graphs
+with a false "Unknown latent file" 400 — even with `allow_missing` correctly
+on. Validation is now advisory: every existence check defers to execution
+time, where wired values resolve and the loader raises the precise error (or
+fresh-runs cleanly with `allow_missing` on). Explicit `start_at` /
+`start_after_clip` pins still validate at queue time when typed literally.
+(Also fixes the repo test suite's stale pre-rename module path.)
+
 **1.2.0** — Cache-race fix. ComfyUI fingerprints a node's inputs at QUEUE time,
 but a checkpoint chain's head pointer rolls at EXECUTION time (when the previous
 clip's Save runs). Queueing clip N+1 while clip N is still rendering therefore

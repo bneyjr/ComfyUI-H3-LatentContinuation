@@ -20,8 +20,8 @@ import tempfile
 import torch
 
 _NODE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                     "..", "rn_h3_latent_continue.py")
-spec = importlib.util.spec_from_file_location("rn_h3_latent_continue",
+                     "..", "nodes.py")
+spec = importlib.util.spec_from_file_location("nodes",
                                               os.path.normpath(_NODE))
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -148,7 +148,8 @@ check("loaded canvas matches", (lmeta["latent_h"], lmeta["latent_w"]) == (48, 84
 check("IS_CHANGED is a fingerprint string",
       mod.H3LoadEndingLatent.IS_CHANGED(os.path.basename(rel)) is not None)
 check("VALIDATE_INPUTS accepts", mod.H3LoadEndingLatent.VALIDATE_INPUTS(os.path.basename(rel)) is True)
-check("VALIDATE_INPUTS rejects unknown", mod.H3LoadEndingLatent.VALIDATE_INPUTS("nope.safetensors") is not True)
+check("VALIDATE_INPUTS defers unknown file to execution (wired-blind fix)",
+      mod.H3LoadEndingLatent.VALIDATE_INPUTS("nope.safetensors") is True)
 
 # ----------------------------------------------------------- continuation
 cont = mod.H3ContinueFromLatent()
@@ -242,8 +243,9 @@ check("allow_missing info says fresh run", "fresh run" in einfo)
 check("VALIDATE_INPUTS accepts missing with allow_missing",
       mod.H3LoadEndingLatent.VALIDATE_INPUTS("never_saved.safetensors",
                                               allow_missing=True) is True)
-check("VALIDATE_INPUTS still rejects missing by default",
-      mod.H3LoadEndingLatent.VALIDATE_INPUTS("never_saved.safetensors") is not True)
+check("VALIDATE_INPUTS defers missing by default (wired allow_missing "
+      "is invisible to validation; load() raises the real error)",
+      mod.H3LoadEndingLatent.VALIDATE_INPUTS("never_saved.safetensors") is True)
 try:
     ld2.load("never_saved.safetensors", allow_missing=False)
     check("load without allow_missing raises on missing", False)
@@ -337,15 +339,24 @@ check("fresh run logged in journal (branch root)",
 check("VALIDATE_INPUTS fresh chain allow_missing ok",
       mod.H3LoadEndingLatent.VALIDATE_INPUTS(
           "x.safetensors", True, "brand_new_chain", 0) is True)
-check("VALIDATE_INPUTS fresh chain strict errors",
+check("VALIDATE_INPUTS defers fresh-chain strict (wired allow_missing "
+      "is invisible to validation; load() raises the real error)",
       mod.H3LoadEndingLatent.VALIDATE_INPUTS(
-          "x.safetensors", False, "brand_new_chain", 0) is not True)
+          "x.safetensors", False, "brand_new_chain", 0) is True)
 
-# IS_CHANGED follows the pointer file
+# IS_CHANGED is an UNCONDITIONAL nonce. The old follow-head .head
+# fingerprint was a race: validation happens at QUEUE time, the head
+# rolls at EXECUTION time, so a beat queued while the previous one
+# renders cache-hits and silently pins the OLD tail (live incident
+# 2026-12-15: no journal LOAD line + Save "no pin record").
 c1 = mod.H3LoadEndingLatent.IS_CHANGED("x.safetensors", True, "ckp_tail", 0)
 sv3.save(tail3, "ckp_tail", update_head=True)
 c2 = mod.H3LoadEndingLatent.IS_CHANGED("x.safetensors", True, "ckp_tail", 0)
-check("IS_CHANGED changes when head rolls", c1 != c2, "%s vs %s" % (c1, c2))
+c3 = mod.H3LoadEndingLatent.IS_CHANGED("x.safetensors", True, "ckp_tail", 0, 3)
+check("IS_CHANGED unconditional nonce (follow-head + pins)",
+      c1 != c2 and c1 != c3 and str(c1).startswith("chain-")
+      and str(c2).startswith("chain-") and str(c3).startswith("chain-"),
+      "%s vs %s vs %s" % (c1, c2, c3))
 
 # back-compat: positional/legacy paths untouched
 check("legacy fixed-file load still works",
@@ -481,14 +492,18 @@ check("rerun-behind-head warn in info", "RERUN" in i5, i5[-140:])
 jr = open(os.path.join(tmp, "fch.journal")).read()
 check("WARN line journaled", "WARN " in jr, jr[-200:])
 
-# IS_CHANGED: pins always re-execute (nonce); follow-head stays cacheable
+# IS_CHANGED: ALL chain loads re-execute (unconditional nonce). The old
+# follow-head "cacheable" property was the queue-vs-execution race that
+# pinned stale tails (live incident 2026-12-15: beat queued while the
+# previous one rendered -> ComfyUI served the cached Load -> no journal
+# LOAD line, Save logged "no pin record").
 c1 = mod.H3LoadEndingLatent.IS_CHANGED("x.safetensors", True, "fch", 1)
 c2 = mod.H3LoadEndingLatent.IS_CHANGED("x.safetensors", True, "fch", 1)
 check("pin IS_CHANGED busts cache (nonce)", c1 != c2, "%s vs %s" % (c1, c2))
 c3 = mod.H3LoadEndingLatent.IS_CHANGED("x.safetensors", True, "fch", 0)
 c4 = mod.H3LoadEndingLatent.IS_CHANGED("x.safetensors", True, "fch", 0)
-check("follow-head IS_CHANGED stable (cacheable)", c3 == c4,
-      "%s vs %s" % (c3, c4))
+check("follow-head IS_CHANGED also busts cache (race fix)",
+      c3 != c4 and str(c3).startswith("chain-"), "%s vs %s" % (c3, c4))
 c5 = mod.H3LoadEndingLatent.IS_CHANGED("x.safetensors", True, "fch", 0, 1)
 check("start_after_clip also busts cache", c5 != c3, "%s vs %s" % (c5, c3))
 
