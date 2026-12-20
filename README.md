@@ -8,6 +8,17 @@ next clip's head - no last-frame-as-reference drift.
 
 ## Changelog
 
+**1.4.0** — New node: **H3ChainStatus**. The journal, head pointer and
+lineage live on disk next to the tails (`output/H3_LATENTS/`) — invisible
+unless you know to go looking there. H3ChainStatus surfaces them inside the
+workflow itself: wire `H3SaveEndingLatent`'s `file` output into its
+`saved_file` input and it executes right after every save, printing the
+chain state — head pointer, checkpoint count, the current lineage branch
+with per-clip pin provenance (your rerun map), and the journal tail — as
+text on the node itself and as a STRING for any text display node
+(e.g. PreviewAny). Re-executes unconditionally every run, like the
+chain-mode Load, so the report is always fresh. 143 unit checks.
+
 **1.3.0** — Validation-defer fix (wired-input blindness). ComfyUI does not pass
 link-converted inputs to `VALIDATE_INPUTS`: when the Load node's widgets are
 wired from another node (e.g. a controls fan), validation receives only
@@ -57,6 +68,7 @@ ended on, and the model renders forward from that context.
 | **H3ContinueFromLatent** | Pins the tail at the head of the fresh clip's latent and outputs the zero noise mask that protects it every sampler step. `pin_audio` carries voice / room tone too. `use_tail` is the continue / render-fresh switch. |
 | **H3TrimClipHead** | Drops the replayed overlap frames (and matching audio samples) from the decoded output, so the saved clip starts where the previous one ended with no duplicate frames. Trim count comes straight from the tail's grid metadata. |
 | **H3ChainControls** | One panel for every chain knob (chain name, start_at, use_tail, pin_audio, allow_missing, slices, save mode). Outputs wire into the matching widget inputs on the other nodes. Disconnect any wire and that node's own control takes over again - nothing is forced through the panel. |
+| **H3ChainStatus** | Live chain state as text, refreshed at the end of every run: head pointer, checkpoint count, the current lineage branch (which clip continued from which checkpoint — your rerun map), and the journal tail. Wire the Save node's `file` output into `saved_file` and it runs right after each save and names the chain automatically; its STRING output feeds any text display node (e.g. PreviewAny). |
 
 ## Wiring
 
@@ -71,6 +83,12 @@ conditioning --> H3LoadEndingLatent --> H3ContinueFromLatent --> sampler
                                        |
                                   CreateVideo --> SaveVideo
 ```
+
+Optional but recommended: also wire `H3SaveEndingLatent`'s `file` output →
+**H3ChainStatus**.saved_file → any text display node. After every run the
+canvas then shows the chain's head pointer, checkpoint count, lineage branch
+and journal tail — no file diving, no guessing which checkpoint to rerun
+from.
 
 Ready-to-run examples (no external images, text-to-video conditioning):
 
