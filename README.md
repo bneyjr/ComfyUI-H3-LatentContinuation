@@ -8,6 +8,17 @@ next clip's head - no last-frame-as-reference drift.
 
 ## Changelog
 
+**1.4.1** — Pin-provenance fix for `use_tail`-off runs. A chain-mode Load
+always re-executes and writes a pin record naming the checkpoint it read,
+but a render with `use_tail` off pins nothing — the checkpoint Save consumed
+that record anyway and journaled a false "(pinned from NNN)" for what was
+actually a fresh render. `H3ContinueFromLatent` now voids the pin record
+whenever it runs with `use_tail` off (and says so in its `info` string), so
+the journal and lineage report the truth: "(fresh run)", `pinned_from = 0`.
+Typical case: an experiment or plate-test render through a chain-enabled
+graph. If a past journal line claimed a pin you did not make, the render was
+still correct — only the provenance note was wrong. 150 unit checks.
+
 **1.4.0** — New node: **H3ChainStatus**. The journal, head pointer and
 lineage live on disk next to the tails (`output/H3_LATENTS/`) — invisible
 unless you know to go looking there. H3ChainStatus surfaces them inside the
@@ -231,7 +242,7 @@ No dependencies beyond ComfyUI itself (torch + safetensors ship with it).
 
 ## Tested
 
-- Unit suite: 101 checks (frame-grid math incl. source alignment,
+- Unit suite: 150 checks (frame-grid math incl. source alignment,
   save/load roundtrip bit-exactness, mask enforcement, checkpoint chain,
   branch lineage, controls passthrough) - `python tests/test_h3_latent_continue.py`
 - Executor E2E on ComfyUI 0.47.1 (CPU) and live production use on

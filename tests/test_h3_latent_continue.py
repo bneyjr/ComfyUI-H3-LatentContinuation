@@ -19,10 +19,16 @@ import tempfile
 
 import torch
 
-_NODE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                     "..", "nodes.py")
-spec = importlib.util.spec_from_file_location("nodes",
-                                              os.path.normpath(_NODE))
+_NODE = None
+for _cand in ("rn_h3_latent_continue.py", "nodes.py"):
+    _p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "..", _cand)
+    if os.path.exists(_p):  # RN-ComfyNames vs the standalone twin (nodes.py)
+        _NODE = os.path.normpath(_p)
+        break
+assert _NODE, "module not found next to tests/"
+spec = importlib.util.spec_from_file_location("rn_h3_latent_continue",
+                                              _NODE)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
@@ -387,9 +393,10 @@ check("panel widget order append-only (saved workflows bind positionally)",
       str(list(mod.H3ChainControls.INPUT_TYPES()["required"])))
 
 # ------------------------------------------------------------- registration
-check("6 nodes registered", set(mod.NODE_CLASS_MAPPINGS) == {
+check("7 nodes registered", set(mod.NODE_CLASS_MAPPINGS) == {
     "H3ExtractEndingLatent", "H3SaveEndingLatent", "H3LoadEndingLatent",
-    "H3ContinueFromLatent", "H3TrimClipHead", "H3ChainControls"},
+    "H3ContinueFromLatent", "H3TrimClipHead", "H3ChainControls",
+    "H3ChainStatus"},
       str(mod.NODE_CLASS_MAPPINGS))
 check("Save is an OUTPUT_NODE (execution not pruned)",
       mod.H3SaveEndingLatent.OUTPUT_NODE is True)
@@ -523,6 +530,82 @@ check("Continue warns on use_tail off + real tail",
       "WARNING" in cinfo_off, cinfo_off[:90])
 _, _, cinfo_on = cont.apply(freshB, loaded, True, use_tail=True)
 check("no warning when use_tail on", "WARNING" not in cinfo_on, cinfo_on[:60])
+
+# v1.4.1 provenance guard: a follow-head Load writes a pin record naming
+# its checkpoint, but a use_tail-off render pins NOTHING - Continue must
+# void the record to fresh so the checkpoint Save journals "(fresh run)"
+# instead of a false "(pinned from NNN)". (Live case: a use-tail-off
+# plate test on a production chain journaled "pinned from" the tail it
+# had merely loaded and ignored.)
+l6, _ = ldf.load("x.safetensors", allow_missing=True, chain_name="fch",
+                 start_at=0)
+check("follow-head load wrote a pin record",
+      os.path.exists(os.path.join(tmp, "fch.pin")))
+_, _, voidinfo = cont.apply(freshB, l6, True, use_tail=False)
+pin = json.load(open(os.path.join(tmp, "fch.pin")))
+check("Continue voids the pin record to fresh",
+      pin.get("mode") == "fresh" and int(pin.get("checkpoint", -1)) == 0,
+      str(pin))
+check("void surfaced in Continue info",
+      "Pin record voided" in voidinfo, voidinfo[:120])
+svf.save(tail, "fch", update_head=True)
+jr = open(os.path.join(tmp, "fch.journal")).read()
+check("use-tail-off save journals (fresh run)",
+      "(fresh run)" in jr.splitlines()[-1]
+      and "(pinned from" not in jr.splitlines()[-1], jr.splitlines()[-1][-80:])
+rows = mod._lineage_rows(tmp, "fch")
+check("use-tail-off lineage row pinned_from=0",
+      rows[-1][2] == 0, str(rows))
+check("voided pin record consumed after save",
+      not os.path.exists(os.path.join(tmp, "fch.pin")))
+# and the normal path is untouched: load + use_tail on still journals the pin
+l7, _ = ldf.load("x.safetensors", allow_missing=True, chain_name="fch",
+                 start_at=0)
+cont.apply(freshB, l7, True, use_tail=True)
+svf.save(tail, "fch", update_head=True)
+jr = open(os.path.join(tmp, "fch.journal")).read()
+check("use_tail on still journals the true pin",
+      "(pinned from 0" in jr.splitlines()[-1], jr.splitlines()[-1][-80:])
+
+# ------------------------------------------------------------- chain status
+st = mod.H3ChainStatus()
+svs = mod.H3SaveEndingLatent()
+svs.save(tail, "stchain", update_head=True)
+svs.save(tail3, "stchain", update_head=True)
+res_st = st.status(saved_file="H3_LATENTS/stchain_002.safetensors")
+rep = res_st["result"][0]
+check("status parses chain from saved_file", "chain: stchain" in rep, rep[:60])
+check("status shows rolled head",
+      "head: stchain_002.safetensors" in rep, rep[:120])
+check("status counts checkpoints",
+      "2 checkpoints (next save -> stchain_003)" in rep, rep[:200])
+check("status shows lineage rows",
+      "clip 1 -> checkpoint 001 (fresh)" in rep
+      and "clip 2 -> checkpoint 002" in rep, rep[:300])
+check("status shows journal tail",
+      "journal (last 2 of 2)" in rep and "SAVE checkpoint 002" in rep,
+      rep[:400])
+check("status ui.text matches report",
+      "\n".join(res_st["ui"]["text"]) == rep, "ui/result mismatch")
+check("status with no selection guides the user",
+      "no chain selected" in st.status()["result"][0], "")
+check("status via chain_name only",
+      "chain: stchain" in st.status(chain_name="stchain")["result"][0], "")
+rep1 = st.status(chain_name="stchain", tail_lines=1)["result"][0]
+check("status tail_lines narrows journal",
+      "journal (last 1 of 2)" in rep1, rep1[:400])
+s1 = mod.H3ChainStatus.IS_CHANGED("stchain")
+s2 = mod.H3ChainStatus.IS_CHANGED("stchain")
+check("status IS_CHANGED unconditional nonce",
+      s1 != s2 and str(s1).startswith("h3-chain-status-"), "%s vs %s" % (s1, s2))
+svs.save(tail, "starch")  # archive-mode base file, no head/lineage
+repa = st.status(chain_name="starch")["result"][0]
+check("status flags archive-mode base file",
+      "archive-mode base file present" in repa
+      and "(none yet" in repa, repa[:200])
+repn = st.status(chain_name="no_such_chain_xyz")["result"][0]
+check("status on unknown chain does not crash",
+      "tails on disk: none yet" in repn and "journal: (none" in repn, repn[:200])
 
 shutil.rmtree(tmp, ignore_errors=True)
 print()
